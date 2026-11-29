@@ -1,0 +1,1048 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Shadow Physics</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #ffffff; }
+  canvas#game { display: block; }
+  #setup { position: fixed; top: 16px; left: 16px; width: 360px; padding: 14px; border-radius: 10px;
+           background: #f7f9fc; color: #333; font: 13px system-ui, sans-serif; box-shadow: 0 2px 16px #0003; display: none; z-index: 100; }
+  #setup h3 { margin: 0 0 8px; font-size: 15px; }
+  #setup label { display: block; margin: 7px 0 2px; }
+  #setup select, #setup button { font: inherit; margin: 2px 4px 2px 0; }
+  #setup input[type=range] { width: 100%; }
+  #preview { width: 100%; background: #000; margin-top: 8px; cursor: crosshair; }
+  #status { margin-top: 6px; color: #a04; min-height: 1.2em; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; }
+  #tune { position: fixed; top: 16px; right: 16px; width: 330px; padding: 14px; border-radius: 10px; display: none;
+          background: #fbfaf7; color: #333; font: 14px system-ui, sans-serif; box-shadow: 0 2px 16px #0003; z-index: 100; }
+  #tune h3 { margin: 0 0 4px; font-size: 15px; } #tune label { display: block; margin: 9px 0 0; cursor: pointer; }
+  #tune small { display: block; color: #777; margin-left: 22px; }
+                 background: #f7f9fc; color: #4a5770; border: 3px solid #9fb6de; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<video id="video" playsinline muted style="display:none"></video>
+<div id="setup">
+  <h3>Shadow Physics setup</h3>
+  <label>Camera</label>
+  <select id="camSel"></select>
+  <button id="btnDefaultCam" title="Uses the camera picked in chrome://settings/content/camera">Use Chrome's default camera</button>
+  <label>Camera placement</label>
+  <select id="modeSel">
+    <option value="projector">On top of the projector</option>
+    <option value="wall">High, near the wall</option>
+  </select>
+  <div class="row" style="margin-top:8px">
+    <button id="btnAuto">A: auto-calibrate</button>
+    <button id="btnManual">C: click corners</button>
+  </div>
+  <label>Shadow: darker than <b id="lowV"></b> of lit wall</label>
+  <input id="low" type="range" min="0.1" max="0.9" step="0.01">
+  <label class="pj">Body: brighter than <b id="highV"></b> of lit wall</label>
+  <input class="pj" id="high" type="range" min="1.05" max="2.5" step="0.01">
+  <label>Push strength <b id="pushV"></b></label>
+  <input id="push" type="range" min="0.3" max="2.5" step="0.05">
+  <canvas id="preview" width="320" height="240"></canvas>
+  <div id="status"></div>
+  <div style="color:#667;margin-top:4px">Red dots = read as shadow. D closes. M = mouse mode.</div>
+</div>
+<div id="tune"><h3>Tuning (T closes)</h3>
+  <div style="color:#777">All off = the version that worked. Flip ONE, play a bit, and report.</div>
+  <div id="tuneList"></div>
+  <div style="color:#777;margin-top:8px">Idle times, colour-blind, volume and the start ring are in Settings (Shift+S).</div>
+  <div style="margin-top:10px;color:#777">V shows the game's idea of your shadow on the wall.</div>
+</div>
+<script src="levels.js"></script>
+<script src="physics.js"></script>
+<script src="shadow.js"></script>
+<script src="sprites.js"></script>
+<script src="balls.js"></script>
+<script src="paint.js"></script>
+<script src="sound.js"></script>
+<script src="demo.js"></script>
+<script src="idle.js"></script>
+<script src="progress.js"></script>
+<script src="ui-font.js"></script>
+<script src="wordmark-fonts.js"></script>
+<script src="wordmark.js"></script>
+<script src="menus.js"></script>
+<script src="art/cracks/manifest.js"></script> <!-- optional: Russell's crack art (art/cracks/README.txt); missing = generated cracks -->
+<script>
+'use strict';
+// Opened straight from inside the zip (Windows copies only index.html): say so instead of a blank wall.
+if (typeof LEVELS === 'undefined' || typeof Physics === 'undefined' || typeof Shadow === 'undefined') {
+  document.body.innerHTML = '<p style="font:24px system-ui;padding:40px;color:#333">Unzip the whole ShadowPhysics folder first (right-click the zip, Extract All), then open index.html from the extracted folder.</p>';
+  throw new Error('game files missing next to index.html');
+}
+// Keep the screen (and PC) awake while the page is open. Chrome drops the lock when the tab is hidden, so re-ask on return.
+// ponytail: needs Chrome/Edge; Windows power plan "never sleep" is the backstop (README).
+function keepAwake() { if (navigator.wakeLock && document.visibilityState === 'visible') navigator.wakeLock.request('screen').catch(e => console.warn('wake lock', e)); }
+keepAwake();
+document.addEventListener('visibilitychange', keepAwake);
+const INTRO = { switch: LEVELS.findIndex(L => (L.gates || []).some(G => G.sw)), beam: LEVELS.findIndex(L => (L.beams || []).length) };
+const GW = 160, GH = 90;                  // shadow grid over the wall
+const KEY = 'shadowphysics.v1';
+// Solid shapes on a light wall. The shadow reader is told what was drawn where (expected below),
+// so the coloured shapes themselves are never mistaken for shadow.
+const C = { bg: '#ffffff', wall: '#efae84', mover: '#f7c48f', ball: '#ffffff', goal: '#94dba0',
+            bumper: '#c9a7f0', breakable: '#d9c4a5', crack: '#8f7655', gate: '#f5e08a', target: '#ef7272', pipe: '#a3d9a5', white: '#ffffff', hud: '#aaaaaa', fake: '#2a2d33', overlay: '#8a5cd6' };
+const progress = Progress.create(LEVELS); // museum progress, in memory only: a page reload or the idle reset starts everyone at level 1
+const expected = Shadow.makeExpected(GW, GH, 12);
+const lumCanvas = document.createElement('canvas'); lumCanvas.width = GW; lumCanvas.height = GH;
+const lumCtx = lumCanvas.getContext('2d', { willReadFrequently: true });
+const lum = new Float32Array(GW * GH);
+const hexRgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+// Paint colours get measured too, one every 30 degrees of hue: a projector's blues and violets look far
+// darker to the camera than their RGB says, so unmeasured paint there read as shadow and pushed the ball.
+const PAINT_KEYS = Array.from({ length: 12 }, (_, i) => 'paint' + i * 30);
+for (const k of PAINT_KEYS) C[k] = '#' + Paint.neon(+k.slice(5)).map(v => v.toString(16).padStart(2, '0')).join('');
+const FLASH_KEYS = ['bg', 'wall', 'mover', 'ball', 'goal', 'bumper', 'breakable', 'gate', 'target', 'pipe', ...PAINT_KEYS];
+const luma = h => { const [r, g, b] = hexRgb(h); return (0.299 * r + 0.587 * g + 0.114 * b) / 255; };
+
+// what's on the wall right now, per shadow cell, as the camera will see it: each pixel is matched
+// to the nearest game colour and given that colour's measured brightness (from calibration)
+function recordProjected() {
+  lumCtx.drawImage(cv, 0, 0, GW, GH);
+  const d = lumCtx.getImageData(0, 0, GW, GH).data;
+  const f = cal && cal.factors;
+  const pal = f ? [...FLASH_KEYS.map(k => [hexRgb(C[k]), f[k] ?? luma(C[k])]), [[0, 0, 0], 0], [[255, 255, 255], 1]] : null;
+  for (let c = 0; c < GW * GH; c++) {
+    const r = d[c * 4], g = d[c * 4 + 1], b = d[c * 4 + 2];
+    if (!pal) { lum[c] = (0.299 * r + 0.587 * g + 0.114 * b) / 255; continue; } // not measured yet: guess
+    let best = 1e9, v = 1;
+    for (const [[pr, pg, pb], fv] of pal) {
+      const dd = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2;
+      if (dd < best) { best = dd; v = fv; }
+    }
+    lum[c] = v;
+  }
+  expected.push(lum);
+}
+
+const cv = document.getElementById('game'), mainG = cv.getContext('2d');
+let g = mainG; // the level's objects are drawn into a layer (see draw), so g is switched to it while they draw
+const video = document.getElementById('video');
+const $ = id => document.getElementById(id);
+
+// ---------- settings + calibration (localStorage) ----------
+const set = { level: 0, mode: 'projector', low: 0.45, high: 1.35, push: 1, deviceId: '', hud: true, overlay: false, ballStyle: 'paintsong', ballV: 0, idleHint: 30, idleReset: 5, reveal: true, paint: true, sound: 1, music: 1, volume: 0.7, cb: 0, target: 1,
+  tune: { solid: true, aim: true, swipe: false, flick: false, predict: false, steady: false, autoBright: false, bodyBright: true, fps60: false } };
+let cal = null; // { corners, camW, camH, white: [], black: [] }
+try {
+  const s = JSON.parse(localStorage.getItem(KEY) || '{}');
+  Object.assign(set, s.set || {});
+  set.tune = Object.assign({ solid: true, aim: true, swipe: false, flick: false, predict: false, steady: false, autoBright: false, bodyBright: true, fps60: false }, (s.set || {}).tune);
+  cal = s.cal || null;
+  if (set.ballV !== 2) { set.ballV = 2; set.ballStyle = 'paintsong'; } // one-time: Paintsong ball is the default now
+  if (!set.musicV) { set.musicV = 1; set.music = 1; } // one-time: background music on by default now
+} catch (e) { console.warn('settings unreadable, starting fresh', e); }
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify({ set, cal })); }
+  catch (e) { status('Could not save settings: ' + e.message); }
+}
+
+// ---------- world ----------
+let W, H, A, world, celebrateUntil = 0;
+function resize() { W = cv.width = innerWidth; H = cv.height = innerHeight; A = W / H; loadLevel(set.level); }
+function physicsCfg() {
+  return { pushGain: set.push, swipe: set.tune.swipe, flick: set.tune.flick, predict: set.tune.predict ? 0.08 : 0, solid: set.tune.solid, aim: set.tune.aim };
+}
+function loadLevel(i) {
+  showHud();
+  set.level = (i + LEVELS.length) % LEVELS.length;
+  world = Physics.createWorld(LEVELS[set.level], A, physicsCfg());
+  celebrateUntil = 0;
+  Paint.reset(); Paint.resetObjects(); assignNotes(); shards.length = 0; Demo.stop();
+  // the level that introduces a mechanic (first one in the list that has it) plays its hand demo EVERY time it
+  // loads: museum visitors are always new
+  const bm = world.beams[0], sg = world.gates.find(R => R.sw);
+  if (bm && set.level === INTRO.beam) Demo.play('beam', { beam: bm, gate: bm.door }, performance.now());
+  else if (sg && set.level === INTRO.switch) Demo.play('switch', { target: sg.sw, gate: sg }, performance.now());
+  save();
+}
+addEventListener('resize', resize);
+
+// ---------- hits: paint + sound ----------
+// Every object gets a scale degree (minor pentatonic, see sound.js) from its index in the level,
+// so a level always sounds the same. walls = marimba, bumpers = glockenspiel, the rest kalimba.
+function assignNotes() {
+  const off = { walls: 0, gates: 1, movers: 2, breakables: 3, spinners: 4, bumpers: 5 };
+  for (const [arr, o] of Object.entries(off)) world[arr].forEach((x, i) => { x.note = (i * 2 + o) % 8; });
+}
+const HIT_VOICE = { wall: 'wall', bumper: 'bumper', edge: 'wall' }; // anything else: 'chime'
+// The ball just hit an object: splatter it and play its note. A short per-object cooldown stops a
+// ball scraping along a face from machine-gunning.
+function onHit(h) {
+  const o = h.obj;
+  if (h.kind === 'portal') { // paint both ends in the pair's colour, whoosh in / out
+    o.painted = true; Paint.splatHit({ ...h, hue: PORTAL_HUES()[o.pair % 2] }, H); Sound.swoop(h.type === 'in');
+    return;
+  }
+  if (h.kind === 'breakable' && !o.broken && o.cracks > (o.crackPts || []).length) // a soft hit cracked it: remember where
+    (o.crackPts = o.crackPts || []).push({ x: Math.max(o.x, Math.min(o.x + o.w, h.x)), y: Math.max(o.y, Math.min(o.y + o.h, h.y)), nx: h.nx, ny: h.ny });
+  if (h.kind === 'breakable') { // rock: shards on every soft hit, rubble when it breaks (even inside the cooldown)
+    if (o.broken) { if (!o.rubbled) { o.rubbled = true; rockBreak(o); } } else rockHit(h);
+  }
+  if (world.t - (o.fxT ?? -1) < 0.12) return;
+  o.fxT = world.t;
+  if (h.kind !== 'edge') Paint.splatHit(h, H); // screen edges: sound only, nothing to paint
+  Sound.hit(HIT_VOICE[h.kind] || 'chime', o.note || 0, h.speed);
+}
+// audio stays locked until the first key press or click
+addEventListener('pointerdown', () => { Sound.start(); applyAudio(); poked = true; });
+addEventListener('pointermove', () => { poked = true; });
+
+// ---------- shadow sources ----------
+let camGrid = null, camGridNew = false, camGridT = 0, camGridDt = 1 / 30;
+let mouseMode = !cal, mouse = null;
+const mouseGrid = { gw: GW, gh: GH, cells: new Uint8Array(GW * GH) };
+const combined = { gw: GW, gh: GH, cells: new Uint8Array(GW * GH) };
+const MOUSE_R = 0.09; // fake shadow disc radius, wall heights
+
+function paintMouse() {
+  mouseGrid.cells.fill(0);
+  if (!mouseMode || !mouse) return;
+  const cw = A / GW, ch = 1 / GH;
+  for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) {
+    const x = (i + 0.5) * cw, y = (j + 0.5) * ch;
+    if ((x - mouse.x) ** 2 + (y - mouse.y) ** 2 < MOUSE_R * MOUSE_R) mouseGrid.cells[j * GW + i] = 1;
+  }
+}
+cv.addEventListener('pointermove', e => { mouse = { x: e.clientX / H, y: e.clientY / H }; });
+cv.addEventListener('pointerleave', () => { mouse = null; });
+cv.addEventListener('pointerdown', e => { mouse = { x: e.clientX / H, y: e.clientY / H }; });
+
+// ---------- camera ----------
+const camCanvas = document.createElement('canvas');
+const camCtx = camCanvas.getContext('2d', { willReadFrequently: true });
+let stream = null, sampler = null, ref = null, flash = null, manualPick = null;
+
+function status(msg) { $('status').textContent = msg || ''; }
+
+async function listCameras() {
+  try {
+    if (!navigator.mediaDevices) throw new Error('this browser has no camera access (use Chrome or Edge)');
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    $('camSel').innerHTML = devs.map((d, k) => `<option value="${d.deviceId}">${d.label || 'Camera ' + (k + 1)}</option>`).join('');
+    if (set.deviceId && devs.some(d => d.deviceId === set.deviceId)) $('camSel').value = set.deviceId;
+  } catch (e) { status('Cannot list cameras: ' + e.message); }
+}
+
+// What each getUserMedia failure means in plain words
+const CAM_ERRORS = {
+  NotAllowedError: 'Camera permission was blocked. Click the camera icon at the right of the address bar, choose Allow, then press D again. Also check Windows Settings > Privacy > Camera.',
+  NotReadableError: 'The camera is busy in another app (Zoom, Teams, Light Apparel, the Camera app...). Close that app, then press D again.',
+  NotFoundError: 'No camera found. Plug the webcam in (try another USB port), wait 5 seconds, then press D again.',
+  OverconstrainedError: 'That camera could not start with these settings.',
+};
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  const want = deviceId => ({ video: {
+    deviceId: deviceId ? { exact: deviceId } : undefined,
+    width: { ideal: cal ? cal.camW : 640 }, height: { ideal: cal ? cal.camH : 480 }, // keep the calibrated size
+    frameRate: set.tune.fps60 ? { ideal: 60 } : undefined } });
+  try {
+    try { stream = await navigator.mediaDevices.getUserMedia(want(set.deviceId)); }
+    catch (e) {
+      // the saved camera may be gone (different laptop, unplugged): fall back to the default one
+      if (!set.deviceId || !/Overconstrained|NotFound/.test(e.name)) throw e;
+      set.deviceId = '';
+      stream = await navigator.mediaDevices.getUserMedia(want(''));
+    }
+  } catch (e) {
+    stream = null;
+    status((CAM_ERRORS[e.name] || 'Camera failed: ' + e.name + ' ' + e.message) + ' Mouse mode (M) still works.');
+    await listCameras(); // so a different camera can still be picked
+    return false;
+  }
+  video.srcObject = stream;
+  await video.play();
+  if (video.requestVideoFrameCallback) {
+    const tick = () => { camFrames++; video.requestVideoFrameCallback(tick); };
+    video.requestVideoFrameCallback(tick);
+  }
+  camCanvas.width = video.videoWidth; camCanvas.height = video.videoHeight;
+  set.deviceId = stream.getVideoTracks()[0].getSettings().deviceId || set.deviceId;
+  await listCameras();
+  rebuildSampler();
+  return true;
+}
+
+// Auto-exposure would make the reference brightness drift; lock it if the camera lets us.
+async function lockExposure() {
+  const track = stream && stream.getVideoTracks()[0];
+  if (!track || !track.getCapabilities) return 'Camera brightness lock not supported by this browser.';
+  const caps = track.getCapabilities(), adv = {};
+  if ((caps.exposureMode || []).includes('manual')) adv.exposureMode = 'manual';
+  if ((caps.whiteBalanceMode || []).includes('manual')) adv.whiteBalanceMode = 'manual';
+  if (!adv.exposureMode) return 'This camera won\'t lock its brightness. Keep room lights steady; recalibrate if things drift.';
+  try { await track.applyConstraints({ advanced: [adv] }); return ''; }
+  catch (e) { return 'Brightness lock failed: ' + e.message; }
+}
+
+function grabFrame() {
+  camCtx.drawImage(video, 0, 0);
+  return camCtx.getImageData(0, 0, camCanvas.width, camCanvas.height).data;
+}
+const wait = ms => new Promise(r => setTimeout(r, ms));
+async function averagedFrame(n = 4) {
+  const acc = new Float32Array(camCanvas.width * camCanvas.height * 4);
+  for (let k = 0; k < n; k++) { const f = grabFrame(); for (let i = 0; i < f.length; i++) acc[i] += f[i]; await wait(60); }
+  return Uint8ClampedArray.from(acc, v => v / n);
+}
+
+function rebuildSampler() {
+  sampler = ref = null;
+  if (!cal || !stream) return;
+  if (cal.camW !== camCanvas.width || cal.camH !== camCanvas.height) { status('Camera resolution changed: press A to recalibrate.'); return; }
+  sampler = Shadow.makeSampler(cal.corners, cal.camW, cal.camH, GW, GH);
+  ref = { white: Float32Array.from(cal.white), black: Float32Array.from(cal.black) };
+}
+
+// White flash, black flash. Corners come from the flashes (auto) or from clicks (manual).
+async function calibrate(manualCorners) {
+  if (!stream && !(await startCamera())) return;
+  $('setup').style.display = 'none';
+  flash = '#fff'; await wait(1200);           // let auto-exposure settle on the white wall
+  const lockMsg = await lockExposure(); await wait(300);
+  const white = await averagedFrame();
+  // grab the black frame quickly: a webcam that can't lock exposure starts brightening a dark
+  // scene within ~0.5 s, which would make the black reference too bright
+  flash = '#000'; await wait(300);
+  const black = await averagedFrame(2);
+  const camW = camCanvas.width, camH = camCanvas.height;
+  const corners = manualCorners || Shadow.findCorners(white, black, camW, camH);
+  if (!corners) {
+    flash = null; $('setup').style.display = 'block';
+    status('Could not find the projection. Press F for fullscreen, darken the room and retry, or press C to click the corners.');
+    return;
+  }
+  const smp = Shadow.makeSampler(corners, camW, camH, GW, GH);
+  const whiteRef = Shadow.cellColors(white, smp);
+  const ref = { white: whiteRef, black: Shadow.capBlack(whiteRef, Shadow.cellColors(black, smp)) };
+  // measure how bright each game colour really looks through this projector + camera
+  const factors = {};
+  for (const k of FLASH_KEYS) {
+    flash = C[k]; await wait(500);
+    factors[k] = Shadow.flashRatio(await averagedFrame(2), smp, ref) ?? 1;
+  }
+  flash = null;
+  $('setup').style.display = 'block';
+  cal = { corners, camW, camH, white: Array.from(ref.white), black: Array.from(ref.black), factors };
+  save(); rebuildSampler();
+  const pct = k => Math.round(cal.factors[k] * 100) + '%';
+  status((lockMsg ? lockMsg + ' ' : '') + 'Calibrated. Colours as the camera sees them (% of white): ' +
+    FLASH_KEYS.filter(k => !PAINT_KEYS.includes(k)).map(k => k + ' ' + pct(k)).join(', ') + '; paint ' + PAINT_KEYS.map(pct).join(' ') + '. Wave a hand: red dots should follow it.');
+}
+
+let lastCamT = 0, camFrames = 0, camFps = 0, fpsT = 0, camShadowN = 0;
+let hudUntil = 0;
+const textZones = []; // { x, y, w, h (canvas px), until }
+function showHud() { hudUntil = performance.now() + 4000; }
+function textZone(x, y, w, h) { textZones.push({ x, y, w, h, until: performance.now() + 500 }); }
+function maskRect(cells, x, y, w, h) {
+  const i0 = Math.max(0, Math.floor(x / W * GW)), i1 = Math.min(GW - 1, Math.ceil((x + w) / W * GW));
+  const j0 = Math.max(0, Math.floor(y / H * GH)), j1 = Math.min(GH - 1, Math.ceil((y + h) / H * GH));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) cells[j * GW + i] = 0;
+}
+function maskTextZones(cells, now) {
+  for (let k = textZones.length - 1; k >= 0; k--) {
+    const z = textZones[k];
+    if (z.until < now) { textZones.splice(k, 1); continue; }
+    const i0 = Math.max(0, Math.floor(z.x / W * GW)), i1 = Math.min(GW - 1, Math.ceil((z.x + z.w) / W * GW));
+    const j0 = Math.max(0, Math.floor(z.y / H * GH)), j1 = Math.min(GH - 1, Math.ceil((z.y + z.h) / H * GH));
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) cells[j * GW + i] = 0;
+  }
+}
+
+function processCamera(now) {
+  if (!stream || !sampler || flash || video.readyState < 2) return;
+  if (now - lastCamT < (set.tune.fps60 ? 14 : 30)) return; // ~30 fps unless the 60 fps switch is on
+  camGridDt = (now - lastCamT) / 1000; lastCamT = now;
+  camGrid = Shadow.classify(grabFrame(), sampler, ref, { mode: set.mode, low: set.low, high: set.high, expLo: expected.lo, expHi: expected.hi,
+      steady: set.tune.steady, autoBright: set.tune.autoBright, bodyBright: set.tune.bodyBright }, camGrid && camGrid.cells);
+  maskTextZones(camGrid.cells, now);
+  for (const R of world.breakables) if (!R.broken) maskRect(camGrid.cells, R.x * H, R.y * H, R.w * H, R.h * H);
+  camGridNew = true;
+  let n = 0; for (let i = 0; i < camGrid.cells.length; n += camGrid.cells[i++]);
+  camShadowN = n; // after the text / demo / hint-hand masking: those never count as interaction
+}
+
+if (navigator.mediaDevices) navigator.mediaDevices.addEventListener('devicechange', listCameras);
+
+// ---------- setup panel ----------
+function syncPanel() {
+  $('modeSel').value = set.mode;
+  for (const k of ['low', 'high', 'push']) { $(k).value = set[k]; $(k + 'V').textContent = (+set[k]).toFixed(2); }
+  document.querySelectorAll('.pj').forEach(el => { el.style.display = set.mode === 'projector' ? '' : 'none'; });
+}
+for (const k of ['low', 'high', 'push']) $(k).addEventListener('input', () => {
+  set[k] = +$(k).value; world.cfg.pushGain = set.push; syncPanel(); save();
+});
+$('modeSel').addEventListener('change', () => { set.mode = $('modeSel').value; syncPanel(); save(); });
+$('camSel').addEventListener('change', async () => { set.deviceId = $('camSel').value; save(); await startCamera(); });
+$('btnAuto').addEventListener('click', () => calibrate());
+$('btnDefaultCam').addEventListener('click', async () => {
+  set.deviceId = ''; save();
+  if (await startCamera()) status('Using: ' + stream.getVideoTracks()[0].label + '. Press A to calibrate.');
+});
+$('btnManual').addEventListener('click', startManual);
+async function startManual() {
+  if (!stream && !(await startCamera())) return;
+  manualPick = []; status('Click the 4 projection corners in the preview: top-left, top-right, bottom-right, bottom-left.');
+}
+$('preview').addEventListener('click', e => {
+  if (!manualPick) return;
+  const r = $('preview').getBoundingClientRect();
+  manualPick.push({ x: (e.clientX - r.left) / r.width * camCanvas.width, y: (e.clientY - r.top) / r.height * camCanvas.height });
+  if (manualPick.length === 4) { const c = manualPick; manualPick = null; calibrate(c); }
+  else status(`Corner ${manualPick.length + 1} of 4…`);
+});
+
+function drawPreview() {
+  if ($('setup').style.display !== 'block') return;
+  const p = $('preview'), pg = p.getContext('2d');
+  if (!stream || video.readyState < 2) { pg.fillStyle = '#000'; pg.fillRect(0, 0, p.width, p.height); return; }
+  pg.drawImage(video, 0, 0, p.width, p.height);
+  const sx = p.width / camCanvas.width, sy = p.height / camCanvas.height;
+  if (cal) {
+    pg.strokeStyle = '#3f6'; pg.lineWidth = 2; pg.beginPath();
+    cal.corners.forEach((c, k) => k ? pg.lineTo(c.x * sx, c.y * sy) : pg.moveTo(c.x * sx, c.y * sy));
+    pg.closePath(); pg.stroke();
+  }
+  if (sampler && camGrid) {
+    pg.fillStyle = '#f22';
+    for (let c = 0; c < GW * GH; c += 2) { // every other cell is plenty for a preview
+      if (!camGrid.cells[c] || sampler.idx[c] < 0) continue;
+      const k = sampler.idx[c];
+      pg.fillRect((k % camCanvas.width) * sx - 1, Math.floor(k / camCanvas.width) * sy - 1, 2, 2);
+    }
+  }
+  if (manualPick) { pg.fillStyle = '#ff0'; manualPick.forEach(c => pg.fillRect(c.x * sx - 3, c.y * sy - 3, 6, 6)); }
+}
+
+// ---------- tuning panel ----------
+const TUNES = [
+  ['solid', 'Solid shadow', 'Shadow is a wall between camera pictures too, so a fast ball cannot fly through an arm.'],
+  ['aim', 'Push the way the hand moves', 'A ball caught deep in a moving shadow leaves the way the hand is going, not through the nearest gap.'],
+  ['swipe', 'Swipe-through hits', 'A hand passing over the ball between camera pictures still hits it.'],
+  ['flick', 'Hand-speed flicks', 'Ball takes your hand speed: quick flick = fast ball.'],
+  ['predict', 'Shadow prediction', 'Guesses ~0.08 s ahead along your motion to hide camera lag.'],
+  ['steady', 'Steady edges', 'Stops shadow edges flickering on and off.'],
+  ['autoBright', 'Brightness compensation', 'Ignores the webcam changing its own brightness.'],
+  ['bodyBright', 'Bright-body check', 'On projector mode: a brightly lit arm also counts. Off = only real dark shadow.'],
+  ['fps60', 'Ask camera for 60 fps', 'Less lag if the webcam supports it (restarts the camera).'],
+];
+function tuneOpen() { return $('tune').style.display === 'block'; }
+function buildTune() {
+  $('tuneList').innerHTML = TUNES.map(([k, name, help]) =>
+    `<label><input type="checkbox" data-k="${k}" ${set.tune[k] ? 'checked' : ''}> ${name}<small>${help}</small></label>`).join('');
+}
+$('tuneList').addEventListener('change', async e => {
+  const k = e.target.dataset.k; if (!k) return;
+  set.tune[k] = e.target.checked; save();
+  Object.assign(world.cfg, physicsCfg());
+  if (k === 'fps60' && stream) await startCamera();
+});
+
+// ---------- menus (staff only: Menus in menus.js) ----------
+function setPaintMode(on) { set.paint = on ? 1 : 0; Paint.reset(); save(); toast(on ? 'Paint mode: the ball paints the floor' : 'Classic mode: no paint'); }
+function applyAudio() {
+  Sound.setMuted(!set.sound); Sound.setVolume(set.volume);
+  if (set.sound && set.music && !Sound.isMusicOn()) Sound.musicOn(0); else if ((!set.sound || !set.music) && Sound.isMusicOn()) Sound.musicOff();
+}
+function applySettings() { Paint.setCB(set.cb); applyAudio(); }
+function openCamera() { $('setup').style.display = 'block'; syncPanel(); if (!stream) startCamera(); }
+function openTune() { $('tune').style.display = 'block'; buildTune(); }
+function startGame() { Menus.show('none'); loadLevel(progress.next()); }
+Menus.init({ levels: LEVELS, progress, set, save, start: startGame, play: i => { Menus.show('none'); loadLevel(i); },
+  applySettings, openCamera, openTune, idleChanged: () => idleCfg() });
+applySettings();
+// finishing a level saves its painting for the level grid
+function saveWin() {
+  let snap = null; try { snap = Paint.snapshot(480, H, W, H); } catch (e) { console.warn('snapshot failed', e); }
+  progress.beat(set.level, snap);
+}
+// While a menu is up the whole screen is masked from the shadow reader (UI is never shadow); only the title's
+// "hold your shadow here" ring stays readable and fills while the shadow covers it for ~1 s.
+let tFill = 0;
+function maskMenus() {
+  const t = Menus.view() === 'title' && set.target ? Menus.targetRect() : null;
+  if (!t) { textZone(0, 0, W, H); return; }
+  textZone(0, 0, W, t.top); textZone(0, t.bottom, W, H - t.bottom); textZone(0, t.top, t.left, t.height); textZone(t.right, t.top, W - t.right, t.height);
+}
+const TARGET_HOLD = 1, TARGET_COVER = 0.5;
+function titleTargetStep(dt) {
+  const t = Menus.view() === 'title' && set.target ? Menus.targetRect() : null;
+  if (!t || !camGrid) { tFill = 0; Menus.setFill(0); return; }
+  const i0 = Math.max(0, Math.floor(t.left / W * GW)), i1 = Math.min(GW - 1, Math.ceil(t.right / W * GW));
+  const j0 = Math.max(0, Math.floor(t.top / H * GH)), j1 = Math.min(GH - 1, Math.ceil(t.bottom / H * GH));
+  let hit = 0, all = 0;
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) { all++; hit += camGrid.cells[j * GW + i]; }
+  tFill = all && hit / all >= TARGET_COVER ? tFill + dt / TARGET_HOLD : Math.max(0, tFill - dt * 2);
+  Menus.setFill(tFill);
+  if (tFill >= 1) { tFill = 0; startGame(); }
+}
+
+// ---------- keys ----------
+const TITLE_KEEPS = ['l', 's', 'd', 't', 'c', 'a', 'm', 'f', 'v', 'h', 'escape', '1', '2', '3', '4', '5', '6', '7', '8', '9']; // keys that do their own job on the title; any other key starts the game
+addEventListener('keydown', e => {
+  showHud(); Sound.start(); applyAudio(); poked = true;
+  const k = e.key.toLowerCase();
+  if (['shift', 'control', 'alt', 'meta'].includes(k)) return;
+  if (Menus.view() === 'title' && !TITLE_KEEPS.includes(k)) { startGame(); return; }
+  if (/^[1-9]$/.test(k) && +k <= LEVELS.length) { Menus.show('none'); loadLevel(+k - 1); return; }
+  if (k === 'l') { Menus.active() ? Menus.show('none') : Menus.show('worlds'); return; }
+  if (k === 's') { Menus.view() === 'settings' ? Menus.back() : Menus.show('settings', e.shiftKey ? 'staff' : undefined); return; }
+  if (k === 'escape') { // closes the D / T panel first, then steps back out of a menu, else opens the level menu
+    if ($('setup').style.display === 'block') $('setup').style.display = 'none';
+    else if (tuneOpen()) $('tune').style.display = 'none';
+    else if (Menus.active()) Menus.back(); else Menus.show('worlds');
+    return;
+  }
+  if (k === 't') { const o = !tuneOpen(); $('tune').style.display = o ? 'block' : 'none'; if (o) buildTune(); return; }
+  if (k === 'v') { set.overlay = !set.overlay; save(); return; }
+  if (k === 'b') {
+    const L = BallFx.STYLES, i = L.findIndex(x => x.id === set.ballStyle);
+    set.ballStyle = L[(i + 1) % L.length].id; save(); toast('Ball: ' + L[(i + 1) % L.length].name); return;
+  }
+  if (k === 'k') { setPaintMode(!set.paint); return; }
+  if (k === 'o') { Sound.isMusicOn() ? Sound.musicOff() : Sound.musicOn(0); set.music = Sound.isMusicOn() ? 1 : 0; save(); toast(Sound.isMusicOn() ? 'Music ON' : 'Music OFF'); return; }
+  if (k === 'g') { set.reveal = !set.reveal; save(); toast(set.reveal ? 'Light reveal ON: the ball colours in what it gets close to' : 'Light reveal OFF'); return; }
+  if (k === 'r') { Physics.resetBall(world); Paint.reset(); Paint.resetObjects(); shards.length = 0; world.breakables.forEach(R => { R.rubbled = false; }); }
+  else if (k === 'n') loadLevel(set.level + 1);
+  else if (k === 'p') loadLevel(set.level - 1);
+  else if (k === 'f') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  else if (k === 'h') { set.hud = !set.hud; save(); }
+  else if (k === 'm') { mouseMode = !mouseMode; toast(mouseMode ? 'Mouse mode ON: move the mouse to push the ball' : 'Mouse mode OFF'); }
+  else if (k === 'a') calibrate();
+  else if (k === 'c') { $('setup').style.display = 'block'; startManual(); }
+  else if (k === 'd') {
+    if ($('setup').style.display === 'block') $('setup').style.display = 'none'; else openCamera();
+  }
+});
+
+// ---------- Gizmo Factory sprites ----------
+// Each SVG (sprites.js) is rasterised once, cropped to its visible pixels, and anything darker than
+// LIFT is lifted to it: the camera can't see a shadow on black, and black reads as shadow to players.
+// Sprites that swap with each other share one crop box, so the pressed button is the same size as
+// the unpressed one instead of being stretched to its own outline.
+const SPR = {}, LIFT = 0.35, RAW = {};
+const CROP_GROUP = { 'gate-button': 'button', 'gate-button-pressed': 'button', 'bumper-idle': 'bumper', 'bumper-activated': 'bumper' };
+function cropAll() {
+  const box = {};
+  for (const [n, r] of Object.entries(RAW)) {
+    const k = CROP_GROUP[n] || n, b = box[k];
+    box[k] = b ? [Math.min(b[0], r.b[0]), Math.min(b[1], r.b[1]), Math.max(b[2], r.b[2]), Math.max(b[3], r.b[3])] : r.b;
+  }
+  for (const [n, r] of Object.entries(RAW)) {
+    const [x0, y0, x1, y1] = box[CROP_GROUP[n] || n];
+    const out = document.createElement('canvas'); out.width = x1 - x0 + 1; out.height = y1 - y0 + 1;
+    out.getContext('2d').drawImage(r.c, -x0, -y0);
+    SPR[n] = out;
+  }
+}
+for (const [name, src] of Object.entries(SPRITE_SRC)) {
+  const vb = atob(src.split(',')[1]).match(/viewBox="([^"]+)"/)[1].split(/[\s,]+/).map(Number);
+  const img = new Image();
+  img.onload = () => {
+    const c = document.createElement('canvas'); c.width = 1024; c.height = Math.round(1024 * vb[3] / vb[2]);
+    const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(img, 0, 0, c.width, c.height);
+    const d = x.getImageData(0, 0, c.width, c.height), px = d.data;
+    let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1;
+    for (let i = 0; i < c.width * c.height; i++) {
+      if (px[i * 4 + 3] < 20) continue;
+      const cx = i % c.width, cy = (i / c.width) | 0;
+      if (cx < x0) x0 = cx; if (cx > x1) x1 = cx; if (cy < y0) y0 = cy; if (cy > y1) y1 = cy;
+      const l = (0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2]) / 255;
+      if (l < LIFT) { const t = (LIFT - l) / (1 - l); for (let k = 0; k < 3; k++) px[i * 4 + k] += (255 - px[i * 4 + k]) * t; }
+    }
+    x.putImageData(d, 0, 0);
+    RAW[name] = { c, b: x1 < 0 ? [0, 0, c.width - 1, c.height - 1] : [x0, y0, x1, y1] };
+    if (Object.keys(RAW).length === Object.keys(SPRITE_SRC).length) cropAll();
+  };
+  img.src = src;
+}
+// draw a sprite into a pixel rect (stretched); false if it hasn't loaded yet (caller draws flat shapes)
+function spr(name, x, y, w, h) { const im = SPR[name]; if (!im) return false; g.drawImage(im, x, y, w, h); return true; }
+
+// ---------- light reveal (G) ----------
+// The level is drawn in full colour, then repainted washed-out grey (never dark: dark reads as
+// shadow), and the colour version shows through a light map that follows the ball. The light map
+// fades slowly, so the ball leaves a short colour trail; winning floods the whole level with colour.
+const REVEAL = { radius: 0.32, afterglow: 1.6, wash: 'grayscale(1) contrast(0.35) brightness(1.35)', res: 0.25 };
+const colorC = document.createElement('canvas'), colorX = colorC.getContext('2d');
+const lightC = document.createElement('canvas'), lightX = lightC.getContext('2d');
+const objC = document.createElement('canvas'), objX = objC.getContext('2d');
+function revealLight(dt, s) {
+  if (colorC.width !== W || colorC.height !== H) { colorC.width = W; colorC.height = H; }
+  const lw = Math.ceil(W * REVEAL.res), lh = Math.ceil(H * REVEAL.res);
+  if (lightC.width !== lw || lightC.height !== lh) { lightC.width = lw; lightC.height = lh; }
+  // update the light map: fade what's there, add light around the ball (all of it on a win)
+  lightX.globalCompositeOperation = 'destination-out';
+  lightX.fillStyle = `rgba(0,0,0,${Math.min(1, dt / REVEAL.afterglow)})`; lightX.fillRect(0, 0, lw, lh);
+  lightX.globalCompositeOperation = 'source-over';
+  if (celebrateUntil) { lightX.fillStyle = '#fff'; lightX.fillRect(0, 0, lw, lh); }
+  const b = world.ball, k = s * REVEAL.res, R = REVEAL.radius * k;
+  const grad = lightX.createRadialGradient(b.x * k, b.y * k, 0, b.x * k, b.y * k, R);
+  grad.addColorStop(0, 'rgba(255,255,255,1)'); grad.addColorStop(0.45, 'rgba(255,255,255,0.85)'); grad.addColorStop(1, 'rgba(255,255,255,0)');
+  lightX.fillStyle = grad; lightX.beginPath(); lightX.arc(b.x * k, b.y * k, R, 0, Math.PI * 2); lightX.fill();
+  // objects washed grey, then their colour version where the light is
+  mainG.filter = REVEAL.wash; mainG.drawImage(objC, 0, 0); mainG.filter = 'none';
+  colorX.globalCompositeOperation = 'source-over'; colorX.clearRect(0, 0, W, H); colorX.drawImage(objC, 0, 0);
+  colorX.globalCompositeOperation = 'destination-in'; colorX.drawImage(lightC, 0, 0, W, H);
+  mainG.drawImage(colorC, 0, 0);
+}
+
+// ---------- drawing ----------
+// cracks: jagged rays bursting from an impact point; one burst to start, one more per soft hit
+// ---- Breakable walls are ROCK (Russell: "Angry Birds style"). Invisible white on white; they show as
+// paint, then damage stages driven by soft hits (R.cracks, 1..3; the hit after that breaks it):
+//   1: bold angular tapered black cracks from the impact point
+//   2: those cracks grow outward, another branch appears, and a chip is knocked off the face
+//        (white notch with a black edge, drawn on top of the paint so the paint can't hide it)
+//   3: cracks link into slabs, more chipped edges: one hit from breaking
+// Everything is built once from a seed per (wall, hit), so nothing flickers; clipped to the wall.
+// Russell's own crack art (art/cracks): window.CRACK_ART = { small, medium, large, rubble } of data: URLs
+// from manifest.js. A set that is missing or empty falls back to the generated cracks / rubble.
+const CRACK_IMGS = {};
+for (const st of ['small', 'medium', 'large', 'rubble']) CRACK_IMGS[st] = ((window.CRACK_ART || {})[st] || []).map(src => { const i = new Image(); i.src = src; return i; });
+const imgReady = i => i && i.complete && i.naturalWidth > 0;
+function rockRnd(seed) { let r = seed * 9301 + 7; return () => ((r = (r * 9301 + 49297) % 233280) / 233280); }
+function rockPath(rnd, x, y, a0, len, n, bend) { // straight segments with sharp bends: rock, not glass
+  const pts = [[x, y]]; let a = a0, sg = rnd() < 0.5 ? 1 : -1;
+  for (let i = 1; i <= n; i++) {
+    a = a0 + sg * (0.15 + rnd() * (bend - 0.15)); sg = -sg * (rnd() < 0.75 ? 1 : -1);
+    x += Math.cos(a) * len / n * (0.7 + 0.6 * rnd()); y += Math.sin(a) * len / n * (0.7 + 0.6 * rnd()); pts.push([x, y]);
+  }
+  return pts;
+}
+// fresh crack for hit k of wall R at impact pt (x, y, nx, ny): main fissure into the wall, 2 branches, chips
+function rockCrack(R, idx, k, pt) {
+  const rnd = rockRnd(idx * 131 + k * 977 + 3), sh = Math.min(R.w, R.h), depth = Math.abs(pt.nx) > Math.abs(pt.ny) ? R.w : R.h;
+  const a0 = Math.atan2(-pt.ny, -pt.nx) + (k % 2 ? -1 : 1) * 0.3, w0 = Math.max(4 / H, sh * 0.1);
+  const mk = (pts, w) => ({ pts, w, jit: pts.map(() => 0.8 + 0.4 * rnd()) });
+  const main = mk(rockPath(rnd, pt.x, pt.y, a0, depth * 1.3 + sh * 0.5, 5, 0.75), w0);
+  const branches = [0, 1].map(b => { const m = main.pts[2 + b];
+    return mk(rockPath(rnd, m[0], m[1], a0 + (b ? 1 : -1) * (0.9 + 0.4 * rnd()), sh * (0.45 + 0.35 * rnd()), 3, 0.6), w0 * 0.45); });
+  const chip = (u0, s) => ({ u0, s, j: [0.7 + 0.4 * rnd(), 0.9 + 0.5 * rnd(), 0.4 + 0.4 * rnd(), 0.7 + 0.3 * rnd()] });
+  // art stamp for this hit (stage 1/2/3 = small/medium/large): which image, spin, flip, size, all seeded
+  const set = ['small', 'medium', 'large'][Math.min(k, 2)], n = CRACK_IMGS[set].length, mult = [1.0 + 0.5 * rnd(), 1.6 + 0.4 * rnd(), 2.2 + 0.6 * rnd()][Math.min(k, 2)];
+  const art = n ? { set, i: Math.floor(rnd() * n), rot: rnd() * 6.283, flip: rnd() < 0.5 ? -1 : 1, side: 2 * mult * Math.max(sh, 0.06) } : null;
+  return { art, pt, main, branches, chips: [chip(0, Math.max(5 / H, sh * 0.11)), chip(-1, Math.max(4 / H, sh * 0.08)), chip(1, Math.max(4 / H, sh * 0.08))],
+           link: [[(rnd() - 0.5) * sh * 0.4, (rnd() - 0.5) * 0.004], [(rnd() - 0.5) * sh * 0.4, (rnd() - 0.5) * 0.004]] };
+}
+function rockTaper(c, f, s) { // black tapered polygon along the first f of the crack
+  const n = c.pts.length - 1, e = Math.max(1, f * n), m = Math.min(n, Math.floor(e)), pts = c.pts.slice(0, m + 1);
+  if (m < n && e > m) { const a = c.pts[m], b = c.pts[m + 1], t = e - m; pts.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]); }
+  const L = [], Rr = [], last = pts.length - 1;
+  pts.forEach((p, i) => {
+    const a = pts[Math.max(0, i - 1)], b = pts[Math.min(last, i + 1)], dx = b[0] - a[0], dy = b[1] - a[1], d = Math.hypot(dx, dy) || 1;
+    const w = i === last ? 0 : c.w * Math.pow(1 - i / last, 0.8) * (c.jit[i] || 1);
+    L.push([(p[0] - dy / d * w) * s, (p[1] + dx / d * w) * s]); Rr.push([(p[0] + dy / d * w) * s, (p[1] - dx / d * w) * s]);
+  });
+  return L.concat(Rr.reverse());
+}
+function rockFill(poly) { g.beginPath(); poly.forEach((q, i) => i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1])); g.closePath(); g.fill(); }
+function rockChip(cr, scale, s) { // a missing angular chip at the impact face: white notch, black edge on its inner sides
+  const { x, y, nx, ny } = cr.pt, tx = -ny, ty = nx;
+  for (const c of cr.chips) {
+    if (c.u0 && scale < 1.4) continue; // more chipped edges only at stage 3
+    const sz = c.s * scale, ox = x + tx * c.u0 * sz * 2.2, oy = y + ty * c.u0 * sz * 2.2;
+    const P = [[-1.0, -0.2], [-0.5, c.j[0] * 0.9], [0.1, c.j[1] * 1.1], [0.8, c.j[2] * 0.8], [1.0, 0.1]].map(([u, v]) => // u along the face, v into the wall
+      [(ox + tx * u * sz - nx * v * sz * 1.1 + nx * sz * 0.3) * s, (oy + ty * u * sz - ny * v * sz * 1.1 + ny * sz * 0.3) * s]);
+    g.fillStyle = '#fff'; g.beginPath(); P.forEach((q, i) => i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1])); g.closePath(); g.fill();
+    g.strokeStyle = '#000'; g.lineWidth = Math.max(2, s * 0.0035); g.lineJoin = 'miter'; g.beginPath(); P.forEach((q, i) => i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1])); g.stroke();
+  }
+}
+function drawCracks(R, idx, s) {
+  const pts = R.crackPts || [], stage = Math.min(R.cracks, pts.length);
+  if (pts.length > R.cracks) pts.length = R.cracks; // R reset
+  R.rock = (R.rock || []).slice(0, pts.length);
+  for (let k = R.rock.length; k < pts.length; k++) R.rock.push(rockCrack(R, idx, k, pts[k]));
+  if (!R.rock.length) return;
+  g.save();
+  g.beginPath(); g.roundRect(R.x * s, R.y * s, R.w * s, R.h * s, Math.min(R.w, R.h) * s / 2); g.clip();
+  if (stage >= 2) R.rock.forEach(cr => rockChip(cr, stage >= 3 ? 1.5 : 1, s));
+  g.fillStyle = '#000';
+  const artOf = cr => cr.art && imgReady(CRACK_IMGS[cr.art.set][cr.art.i]) ? CRACK_IMGS[cr.art.set][cr.art.i] : null;
+  R.rock.forEach((cr, k) => {
+    const im = artOf(cr);
+    if (im) { // stamped art: image centre just inside the impact point
+      g.save(); g.translate((cr.pt.x - cr.pt.nx * cr.art.side * 0.2) * s, (cr.pt.y - cr.pt.ny * cr.art.side * 0.2) * s); g.rotate(cr.art.rot); // nudged into the wall: half of it would be outside g.scale(cr.art.flip, 1);
+      g.drawImage(im, -cr.art.side * s / 2, -cr.art.side * s / 2, cr.art.side * s, cr.art.side * s); g.restore();
+      return;
+    }
+    const f = Math.min(1, 0.55 + 0.25 * (stage - k)); // older cracks have had more time to grow
+    rockFill(rockTaper(cr.main, f, s));
+    cr.branches.forEach((b, i) => { if (i === 0 || stage >= 2) rockFill(rockTaper(b, f, s)); });
+    if (stage >= 3 && k > 0 && !artOf(R.rock[k - 1])) { // link this fracture to the previous one: slabs
+      const p = R.rock[k - 1], sh = Math.min(R.w, R.h);
+      [[p.main.pts[p.main.pts.length - 1], cr.main.pts[cr.main.pts.length - 1], 0], [[p.pt.x, p.pt.y], [cr.pt.x, cr.pt.y], 1]].forEach(([A, B, j]) => {
+        const mid = [(A[0] + B[0]) / 2 + cr.link[j][0], (A[1] + B[1]) / 2 + cr.link[j][1]];
+        rockFill(rockTaper({ pts: [A, [(A[0] + mid[0]) / 2 + cr.link[j][1] * 4, (A[1] + mid[1]) / 2], mid, [(B[0] + mid[0]) / 2, (B[1] + mid[1]) / 2 - cr.link[j][1] * 4], B], w: Math.max(2.4 / H, sh * 0.045), jit: [1, 1, 1, 1, 1] }, 1, s));
+      });
+    }
+  });
+  g.restore();
+}
+
+// ---- rock debris and rubble: light-grey angular shards (never dark), on the frame clock (world.t
+// stops while the win message shows: that froze the target chips into a white square)
+const shards = []; // { x, y, vx, vy, rot, vr, size, pts, t0, life, col, g }
+const SHARD_COLS = ['#d4d4d4', '#c2c2c2', '#e0e0e0', '#b8b8b8'];
+function addShard(x, y, vx, vy, size, life, grav) {
+  const n = 3 + (Math.random() * 2 | 0);
+  shards.push({ x, y, vx, vy, rot: Math.random() * 6, vr: (Math.random() - 0.5) * 12, size, life, g: grav, t0: fxNow,
+    pts: Array.from({ length: n }, (_, i) => [Math.cos(i / n * 6.283 + Math.random() * 0.8), Math.sin(i / n * 6.283 + Math.random() * 0.8)].map(v => v * (0.55 + Math.random() * 0.6))),
+    col: SHARD_COLS[Math.random() * SHARD_COLS.length | 0] });
+}
+function rockHit(h) { // every soft hit: a few shards fly off the impact point, away from the wall
+  const a0 = Math.atan2(h.ny, h.nx);
+  for (let i = 0, n = 4 + (Math.random() * 3 | 0); i < n; i++) {
+    const a = a0 + (Math.random() - 0.5) * 1.8, v = 0.15 + Math.random() * 0.35;
+    addShard(h.x, h.y, Math.cos(a) * v, Math.sin(a) * v, 0.006 + Math.random() * 0.006, 0.5 + Math.random() * 0.3, 0.5);
+  }
+}
+function rockBreak(R) { // burst into rubble that flies, falls and fades over ~0.8 s, plus a dust puff
+  for (let i = 0; i < 26; i++) {
+    const x = R.x + Math.random() * R.w, y = R.y + Math.random() * R.h, a = Math.random() * 6.283, v = 0.1 + Math.random() * 0.4;
+    addShard(x, y, Math.cos(a) * v, Math.sin(a) * v - 0.1, 0.01 + Math.random() * 0.016, 0.6 + Math.random() * 0.3, 1.4);
+  }
+  for (let i = 0; i < 12; i++) shards.push({ puff: true, x: R.x + R.w / 2 + (Math.random() - 0.5) * R.w, y: R.y + R.h * Math.random(), vx: (Math.random() - 0.5) * 0.25, vy: (Math.random() - 0.5) * 0.25,
+    size: 0.015 + Math.random() * 0.02, life: 0.7, g: 0, t0: fxNow, col: '#e4e4e4' });
+  if (CRACK_IMGS.rubble.length) for (const d of shards) if (!d.puff && d.t0 === fxNow && d.size > 0.009) d.img = CRACK_IMGS.rubble[Math.random() * CRACK_IMGS.rubble.length | 0];
+}
+function drawShards(s) {
+  for (let i = shards.length - 1; i >= 0; i--) {
+    const d = shards[i], e = (fxNow - d.t0) / 1000;
+    if (e > d.life) { shards.splice(i, 1); continue; }
+    const k = e / d.life, x = d.x + d.vx * e, y = d.y + d.vy * e + 0.5 * d.g * e * e;
+    g.globalAlpha = (1 - k) * (d.puff ? 0.6 : 0.95); g.fillStyle = d.col;
+    if (d.puff) { g.beginPath(); g.arc(x * s, y * s, d.size * s * (1 + k * 1.5), 0, Math.PI * 2); g.fill(); continue; }
+    g.save(); g.translate(x * s, y * s); g.rotate(d.rot + d.vr * e); g.beginPath();
+    d.pts.forEach((p, j) => j ? g.lineTo(p[0] * d.size * s, p[1] * d.size * s) : g.moveTo(p[0] * d.size * s, p[1] * d.size * s)); g.closePath(); g.fill();
+    if (imgReady(d.img)) { g.globalAlpha *= 0.35; g.drawImage(d.img, -d.size * s * 1.6, -d.size * s * 1.6, d.size * s * 3.2, d.size * s * 3.2); } // Russell's rubble art, faint over the grey chunk
+    g.restore();
+  }
+  g.globalAlpha = 1;
+}
+
+// switch door: the door is a blast door; the switch is a round button you cover with your shadow.
+// A dotted line links them, the button fills as it is covered, and a ring counts down the 2 s hold.
+function drawGate(R, s) {
+  const t = world.t, cfg = world.cfg;
+  if (!R.open && spr('blast-door-1', R.x * s, R.y * s, R.w * s, R.h * s)) { /* Gizmo blast door */ }
+  else if (!R.open) {
+    g.fillStyle = C.gate; g.fillRect(R.x * s, R.y * s, R.w * s, R.h * s);
+    g.fillStyle = C.white; // hazard stripes
+    const step = Math.max(R.w, 0.02) * s * 1.6;
+    for (let y = R.y * s + step * 0.3; y < (R.y + R.h) * s - step * 0.3; y += step) g.fillRect(R.x * s, y, R.w * s, step * 0.25);
+  } else if (SPR['blast-door-1']) { // open: a faint ghost of the door
+    g.globalAlpha = 0.15; spr('blast-door-1', R.x * s, R.y * s, R.w * s, R.h * s); g.globalAlpha = 1;
+  } else { // retracted: stubs at both ends, faint outline of where it was
+    const cap = Math.min(R.h, R.w > R.h ? R.h : 0.05);
+    g.globalAlpha = 0.18; g.fillStyle = C.gate; g.fillRect(R.x * s, R.y * s, R.w * s, R.h * s); g.globalAlpha = 1;
+    g.fillRect(R.x * s, R.y * s, R.w * s, cap * s); g.fillRect(R.x * s, (R.y + R.h - cap) * s, R.w * s, cap * s);
+  }
+  const sw = R.sw; if (!sw) return;
+  const cx = sw.x * s, cy = sw.y * s, r = sw.r * s;
+  // link dots from switch to door
+  const dx = R.x + R.w / 2 - sw.x, dy = Math.max(R.y, Math.min(R.y + R.h, sw.y)) - sw.y, d = Math.hypot(dx, dy);
+  g.fillStyle = C.gate;
+  for (let k = 1; k * 0.035 < d - sw.r; k++) {
+    const f = (sw.r + k * 0.035) / d; if (f >= 1) break;
+    g.beginPath(); g.arc((sw.x + dx * f) * s, (sw.y + dy * f) * s, s * 0.006, 0, Math.PI * 2); g.fill();
+  }
+  // button: Gizmo gate button (red, turns to the green pressed one while the door is open);
+  // a ring fills around it as your shadow covers it
+  const im = SPR[R.open ? 'gate-button-pressed' : 'gate-button'];
+  if (im) { // resting on its wall block (Physics.switchBase)
+    const base = Physics.switchBase(sw), bw = r * 1.8, bh = bw * im.height / im.width;
+    g.drawImage(im, cx - bw / 2, base.y * s - bh, bw, bh);
+  }
+  else { g.fillStyle = C.gate; g.beginPath(); g.arc(cx, cy, r * 0.8, 0, Math.PI * 2); g.fill(); }
+  const fill = Math.max(R.demoCover || 0, R.covered ? 1 : Math.min(1, (R.cover || 0) / cfg.gateCover));
+  g.strokeStyle = C.gate; g.lineWidth = s * 0.008; g.lineCap = 'round';
+  g.globalAlpha = 0.35; g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.stroke(); g.globalAlpha = 1;
+  if (fill > 0) { g.beginPath(); g.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + fill * Math.PI * 2); g.stroke(); }
+  // hold countdown ring after the shadow leaves
+  if (!R.covered && t < R.holdUntil) {
+    g.strokeStyle = C.gate; g.lineWidth = s * 0.012; g.lineCap = 'round';
+    g.beginPath(); g.arc(cx, cy, r * 1.3, -Math.PI / 2, -Math.PI / 2 + ((R.holdUntil - t) / cfg.gateHold) * Math.PI * 2); g.stroke();
+  }
+}
+
+// wall: white with rounded ends and a thin black outline (Russell 2026-10-06, replaced the Gizmo
+// bricks). The outline is thin and the shadow reader's expected map is built from this canvas, so
+// it isn't read as shadow.
+const WALL_LINE = 0.005; // outline width, wall heights
+function drawWall(R, s) {
+  const x = R.x * s, y = R.y * s, w = R.w * s, h = R.h * s, r = Math.min(w, h) / 2;
+  g.fillStyle = C.white; g.strokeStyle = '#000'; g.lineWidth = WALL_LINE * s; g.lineJoin = 'round';
+  g.beginPath(); g.roundRect(x, y, w, h, r); g.fill(); g.stroke();
+}
+
+// light beams: a lamp, a streak of soft UON-coloured light, and a ring receiver. The streak is drawn only
+// up to where it is cut (shadow or ball), with a splash of light there. All light colours: nothing dark.
+function drawBeams(s) {
+  const t = fxNow / 1000;
+  world.beams.forEach((m, i) => {
+    const c = Paint.neon(Paint.HUES[(i * 4 + 6) % Paint.HUES.length]), rgb = a => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+    const stop = m.demoStop || (m.lit ? null : { x: m.sx, y: m.sy }), ex = m.ex * s, ey = m.ey * s;
+    const tx = (stop ? stop.x : m.rx) * s, ty = (stop ? stop.y : m.ry) * s, lit = m.lit && !m.demoStop;
+    g.save(); g.lineCap = 'round';
+    for (const [w, a] of [[0.032, 0.14], [0.016, 0.28], [0.006, 0.6]]) { // soft glow -> core
+      g.strokeStyle = rgb(a); g.lineWidth = s * w; g.beginPath(); g.moveTo(ex, ey); g.lineTo(tx, ty); g.stroke();
+    }
+    g.strokeStyle = 'rgba(255,255,255,0.85)'; g.lineWidth = s * 0.0025; g.setLineDash([s * 0.04, s * 0.03]); g.lineDashOffset = -t * s * 0.35; // shimmer running along it
+    g.beginPath(); g.moveTo(ex, ey); g.lineTo(tx, ty); g.stroke(); g.setLineDash([]);
+    if (stop) { // splash where the light is cut
+      const p = 0.7 + 0.3 * Math.sin(t * 9), gr = g.createRadialGradient(tx, ty, 0, tx, ty, s * 0.05 * p);
+      gr.addColorStop(0, rgb(0.9)); gr.addColorStop(1, rgb(0)); g.fillStyle = gr; g.beginPath(); g.arc(tx, ty, s * 0.05 * p, 0, Math.PI * 2); g.fill();
+    }
+    // lamp: small light disc with a nozzle toward the beam
+    const a = Math.atan2(m.ry - m.ey, m.rx - m.ex);
+    g.fillStyle = rgb(0.35); g.strokeStyle = rgb(0.9); g.lineWidth = s * 0.004;
+    g.beginPath(); g.arc(ex, ey, s * 0.02, 0, Math.PI * 2); g.fill(); g.stroke();
+    g.beginPath(); g.moveTo(ex + Math.cos(a - 0.6) * s * 0.02, ey + Math.sin(a - 0.6) * s * 0.02); g.lineTo(ex + Math.cos(a) * s * 0.04, ey + Math.sin(a) * s * 0.04);
+    g.lineTo(ex + Math.cos(a + 0.6) * s * 0.02, ey + Math.sin(a + 0.6) * s * 0.02); g.stroke();
+    // receiver: ring that fills with colour while lit, goes pale grey when cut; countdown ring while the door is held open
+    const rx = m.rx * s, ry = m.ry * s, rr = m.r * s;
+    g.lineWidth = s * 0.006; g.strokeStyle = lit ? rgb(0.95) : '#c8c8c8'; g.fillStyle = lit ? rgb(0.4 + 0.15 * Math.sin(t * 4)) : 'rgba(200,200,200,0.15)';
+    g.beginPath(); g.arc(rx, ry, rr, 0, Math.PI * 2); g.fill(); g.stroke();
+    if (m.lit && world.t < m.door.holdUntil) {
+      g.strokeStyle = rgb(0.9); g.lineWidth = s * 0.008;
+      g.beginPath(); g.arc(rx, ry, rr * 1.35, -Math.PI / 2, -Math.PI / 2 + ((m.door.holdUntil - world.t) / m.hold) * Math.PI * 2); g.stroke();
+    }
+    g.restore();
+  });
+}
+
+// switch door: while its button is covered (ring running) and while it is held open, the door's outline
+// glows wherever it is, so it is noticed even when you are watching the button. Light colour, never dark.
+function drawDoorGlow(s) {
+  const t = fxNow / 1000;
+  for (const R of world.gates) {
+    if (!(R.covered || world.t < R.holdUntil || R.demoGlow)) continue;
+    const c = Paint.neon(185), pulse = 0.5 + 0.5 * Math.sin(t * 5);
+    g.save(); g.lineJoin = 'round';
+    g.shadowColor = `rgba(${c[0]},${c[1]},${c[2]},0.9)`; g.shadowBlur = s * (0.02 + 0.015 * pulse);
+    g.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},${0.55 + 0.4 * pulse})`; g.lineWidth = Math.max(3, s * 0.006);
+    g.beginPath(); g.roundRect(R.x * s, R.y * s, R.w * s, R.h * s, Math.min(R.w, R.h) * s / 2); g.stroke(); g.stroke();
+    g.restore();
+  }
+}
+
+// Portals are hidden like every barrier until the ball finds one; then (Paintsong) a spinning arc in
+// the pair's colour, the two ends of a pair turning opposite ways.
+const PORTAL_HUES = () => set.cb ? [215, 30] : [185, 40]; // one fixed colour per pair: cyan / amber (blue / orange colour-blind)
+function drawPortals(s) {
+  const t = fxNow / 1000, H = PORTAL_HUES();
+  g.save(); g.lineWidth = Math.max(3, s * 0.006); g.lineCap = 'round';
+  for (const p of world.portals) if (p.painted) {
+    const a = t * 2 * (p.other.x > p.x ? 1 : -1);
+    g.strokeStyle = Paint.css(Paint.neon(H[p.pair % H.length]), 0.9);
+    g.beginPath(); g.arc(p.x * s, p.y * s, p.r * s, a, a + Math.PI * 1.5); g.stroke();
+  }
+  g.restore();
+}
+
+// target: red/white bullseye (Gizmo Factory). A hit shatters it into flying chips.
+function drawTarget(G, s) {
+  const cx = G.x * s, cy = G.y * s, r = G.r * s;
+  if (!G.hit) {
+    G.shatterAt = null;
+    [1, 0.78, 0.56, 0.36, 0.18].forEach((f, i) => {
+      g.fillStyle = i % 2 ? C.white : C.target; g.beginPath(); g.arc(cx, cy, r * f, 0, Math.PI * 2); g.fill();
+    });
+    return;
+  }
+  // chips fly on the real clock: world.t stops while the win message shows, which froze the chips in
+  // a pile at the target's centre (the white square that stayed after the last target broke)
+  if (G.shatterAt == null) G.shatterAt = fxNow;
+  const e = (fxNow - G.shatterAt) / 1000; if (e > 0.9) return;
+  g.globalAlpha = Math.max(0, 1 - e / 0.9);
+  for (let i = 0; i < 18; i++) {
+    const a = (i / 18) * Math.PI * 2 + i * 0.37, v = (0.35 + (i % 5) * 0.08) * s, size = r * (0.18 + (i % 3) * 0.08);
+    g.fillStyle = i % 2 ? C.white : C.target;
+    g.save(); g.translate(cx + Math.cos(a) * v * e, cy + Math.sin(a) * v * e); g.rotate(e * (i % 2 ? 6 : -6));
+    g.fillRect(-size / 2, -size / 2, size, size); g.restore();
+  }
+  g.globalAlpha = 1;
+}
+
+let fxNow = 0; // ms, the frame clock for effects that must keep running while physics is paused
+function draw(now) {
+  fxNow = now;
+  const s = H; // world units are wall heights
+  const fxDt = Math.min(0.05, (now - (draw.lastNow || now)) / 1000); draw.lastNow = now;
+  // layers: floor, paint (always full colour), then the level's objects (washed grey outside the
+  // ball's light when reveal is on), then the ball on top
+  mainG.fillStyle = C.bg; mainG.fillRect(0, 0, W, H);
+  if (set.paint) { Paint.update(world.ball, s, W, H); Paint.draw(mainG); }
+  if (objC.width !== W || objC.height !== H) { objC.width = W; objC.height = H; }
+  objX.clearRect(0, 0, W, H);
+  g = objX;
+  // Exploration mode: walls, movers, spinners, bumpers and portals are NOT drawn. They only show as the
+  // paint the ball leaves on them (Paint.drawObjects). Switch doors and targets stay visible.
+  world.gates.forEach(R => drawGate(R, s));
+  world.goals.forEach(G => drawTarget(G, s));
+  g = mainG;
+  if (set.reveal) revealLight(fxDt, s); else mainG.drawImage(objC, 0, 0);
+  // cracked walls: plain white, NO outline (Russell), so on the white floor they only show as paint and black cracks
+  Paint.drawObjects(mainG, s, now / 1000); // splatter + hit flashes on everything the ball has touched, full colour
+  if (set.cb) for (const b of Paint.drawMarks(mainG, s)) textZone(b.x, b.y, b.w, b.h); // colour-blind type marks (light grey)
+  world.breakables.forEach((R, i) => { if (!R.broken) drawCracks(R, i, s); });
+  drawShards(s);
+  drawPortals(s);
+  drawDoorGlow(s);
+  drawBeams(s);
+  // fake shadow in mouse mode (there is no real one at a desk)
+  if (mouseMode && mouse) { g.fillStyle = C.fake; g.beginPath(); g.arc(mouse.x * s, mouse.y * s, MOUSE_R * s, 0, Math.PI * 2); g.fill(); }
+  if (!BallFx.STYLES.some(x => x.id === set.ballStyle)) set.ballStyle = 'paintsong'; // old saved index
+  Demo.draw(g, s, now, textZone);
+  drawIdle(s, now); // first-time hand demo (light grey, masked from the shadow reader)
+  BallFx.draw(g, world.ball, s, fxDt, set.ballStyle, now / 1000, C.ball, null); // no white halo round the ball (Russell 2026-10-06)
+  if (celebrateUntil) {
+    g.fillStyle = C.goal; g.font = `bold ${Math.round(H * 0.08)}px system-ui, sans-serif`; g.textAlign = 'center';
+    g.fillText('Nice!', W / 2, H * 0.5); g.textAlign = 'left';
+  }
+  if (set.overlay && camGrid && !mouseMode) { // outline of what the game thinks is shadow
+    const cw = W / GW, ch = H / GH, cells = camGrid.cells;
+    g.fillStyle = C.overlay;
+    for (let j = 1; j < GH - 1; j++) for (let i = 1; i < GW - 1; i++) {
+      const c = j * GW + i;
+      if (cells[c] && (!cells[c - 1] || !cells[c + 1] || !cells[c - GW] || !cells[c + GW])) g.fillRect(i * cw, j * ch, cw, ch);
+    }
+  }
+  if (set.overlay) {
+    g.fillStyle = C.overlay; g.font = `bold ${Math.round(H * 0.025)}px system-ui, sans-serif`;
+    g.fillText(stream ? `camera ${camFps} fps` : 'no camera', W - H * 0.3, H * 0.05);
+    textZone(W - H * 0.32, 0, H * 0.32, H * 0.08);
+  }
+  if (set.hud && now < hudUntil) { // shows for a few seconds after a level starts or a key press
+    g.fillStyle = C.hud; g.font = `bold ${Math.round(H * 0.028)}px system-ui, sans-serif`;
+    g.fillText(`${set.level + 1}/${LEVELS.length}  ${LEVELS[set.level].name}  ·  ${set.paint ? 'Paint' : 'Classic'} mode`, H * 0.03, H * 0.05);
+    const src = mouseMode ? 'mouse mode' : sampler ? (set.mode === 'projector' ? 'camera on projector' : 'camera on wall')
+      : stream ? 'camera needs calibrating: D then A' : 'no camera: D to set up, M for mouse';
+    g.font = `${Math.round(H * 0.02)}px system-ui, sans-serif`;
+    const help = src + '   Esc/L levels · Shift+S settings · B ball look · G light reveal · K paint · O music · T tuning · V overlay · M mouse · R reset · H hide';
+    g.fillText(help, H * 0.03, H * 0.085);
+    textZone(0, 0, H * 0.06 + Math.max(g.measureText(help).width, H * 0.5), H * 0.11);
+  }
+  if (now < toastUntil) {
+    g.fillStyle = '#8a96ad'; g.font = `bold ${Math.round(H * 0.035)}px system-ui, sans-serif`; g.textAlign = 'center';
+    g.fillText(toastText, W / 2, H * 0.12); g.textAlign = 'left';
+    textZone(W * 0.15, H * 0.07, W * 0.7, H * 0.07);
+  }
+}
+
+let toastText = '', toastUntil = 0;
+function toast(t) { toastText = t; toastUntil = performance.now() + 2500; }
+
+
+// ---------- museum idle: hint hand after a while, reset to level 1 after a long while ----------
+// Interaction = a key / mouse input, or real shadow cells above a noise floor (the camera grid after the
+// text / demo / hint-hand masking, so the hint hand and the HUD can never count). Paused while the setup
+// or tuning panel is open or a calibration flash is running.
+const IDLE_NOISE_CELLS = 40, qs = new URLSearchParams(location.search);
+const idle = Idle.create({});
+function idleCfg() { // URL ?idleHint=2&idleReset=6 (seconds) overrides the saved settings, for testing
+  idle.cfg.hintAfter = qs.has('idleHint') ? +qs.get('idleHint') : set.idleHint;
+  idle.cfg.resetAfter = qs.has('idleReset') ? +qs.get('idleReset') : set.idleReset * 60;
+  if (qs.has('idleRepeat')) idle.cfg.repeat = +qs.get('idleRepeat');
+}
+idleCfg();
+let poked = false, hintCycle = -1, hintMime = null, idleDemo = false, idleFade = null; // idleFade: { t0, out }
+function stopHint() { hintCycle = -1; hintMime = null; if (idleDemo) { Demo.stop(); idleDemo = false; } }
+function startHint(cycle, now) {
+  const mech = world.beams.length ? 'beam' : world.gates.some(R => R.sw) ? 'switch' : null;
+  if (mech && cycle % 2 === 0) { // levels with a mechanic mime it first, then the push, alternating
+    const bm = world.beams[0], sg = world.gates.find(R => R.sw);
+    if (mech === 'beam') Demo.play('beam', { beam: bm, gate: bm.door }, now); else Demo.play('switch', { target: sg.sw, gate: sg }, now);
+    idleDemo = true; return;
+  }
+  const G = world.goals.find(q => !q.hit) || world.goals[0], b = world.ball;
+  hintMime = { x: b.x, y: b.y, ang: Math.atan2(G.y - b.y, G.x - b.x) };
+}
+function idleStep(now) {
+  const paused = $('setup').style.display === 'block' || tuneOpen() || !!flash;
+  const interacted = poked || camShadowN >= IDLE_NOISE_CELLS; poked = false;
+  const st = idle.tick(now / 1000, interacted && !idleFade, paused);
+  if (interacted && idleFade && idleFade.out) idleFade = null; // someone came back during the fade-out: stay
+  if (interacted) stopHint();
+  else if (st.hint) {
+    if (st.cycle !== hintCycle) { stopHint(); hintCycle = st.cycle; startHint(st.cycle, now); }
+    if (hintMime) hintMime.u = st.u;
+  } else if (hintCycle !== -1) stopHint();
+  if (st.reset && !idleFade) { stopHint(); idleFade = { t0: now, out: true }; }
+  if (idleFade) {
+    const e = (now - idleFade.t0) / 1000;
+    if (idleFade.out && e >= 1) { progress.wipe(); Menus.show('none'); loadLevel(0); idle.touch(now / 1000); idleFade = { t0: now, out: false }; }
+    else if (!idleFade.out && e >= 0.6) idleFade = null;
+  }
+}
+function drawIdle(s, now) {
+  if (hintMime && hintMime.u !== undefined) Demo.glide(g, s, hintMime.u, hintMime.x, hintMime.y, hintMime.ang, textZone);
+  if (idleFade) {
+    const e = (now - idleFade.t0) / 1000;
+    g.fillStyle = `rgba(255,255,255,${idleFade.out ? Math.min(1, e) : Math.max(0, 1 - e / 0.6)})`; g.fillRect(0, 0, W, H);
+    textZone(0, 0, W, H); // the fade is not a shadow either
+  }
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function frame(now) {
+  if (now - fpsT > 1000) { camFps = Math.round(camFrames * 1000 / (now - fpsT)); camFrames = 0; fpsT = now; }
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (flash) { idle.touch(now / 1000); g.fillStyle = flash; g.fillRect(0, 0, W, H); requestAnimationFrame(frame); return; } // calibrating: not idle
+  const menuUp = Menus.active();
+  if (menuUp) maskMenus();
+  processCamera(now);
+  idleStep(now);
+  if (menuUp) titleTargetStep(dt);
+  paintMouse();
+  const setupOpen = $('setup').style.display === 'block';
+  // only hand physics a shadow when it is new (the camera is slower than the display)
+  let shadow = null, shadowDt = dt;
+  if (mouseMode || camGridNew) {
+    const cam = camGrid && camGrid.cells, m = mouseGrid.cells;
+    for (let i = 0; i < combined.cells.length; i++) combined.cells[i] = (cam && cam[i]) | m[i];
+    shadow = combined;
+    if (camGridNew && !mouseMode) shadowDt = camGridDt;
+    camGridNew = false;
+  }
+  if (!setupOpen && !menuUp && !celebrateUntil) {
+    Physics.step(world, dt, shadow, shadowDt);
+    if (world.won) { celebrateUntil = now + 2000; saveWin(); }
+  }
+  for (const h of world.hits) onHit(h);
+  world.hits = [];
+  if (world.beams.some(m => m.lit)) Sound.humOn(); else Sound.humOff(); // quiet hum while any beam is intact
+  for (const R of world.gates) { // door cues: a click as the button is covered, a chime as the door opens / closes
+    if (R.sw && R.covered && !R.sfxCov) Sound.click();
+    if (R.open !== !!R.sfxOpen) Sound.chime(R.open);
+    R.sfxCov = R.covered; R.sfxOpen = R.open;
+  }
+  for (const G of world.goals) { if (G.hit && !G.sfx) Sound.goal(0); G.sfx = G.hit; }
+  if (celebrateUntil && now > celebrateUntil) loadLevel(set.level + 1);
+  draw(now);
+  recordProjected();
+  drawPreview();
+  requestAnimationFrame(frame);
+}
+
+resize();
+syncPanel();
+Menus.show('title');
+if (cal && navigator.mediaDevices) startCamera(); // calibrated before: go straight to play
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
